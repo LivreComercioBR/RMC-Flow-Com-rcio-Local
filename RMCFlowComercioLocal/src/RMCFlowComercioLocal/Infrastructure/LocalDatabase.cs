@@ -1,8 +1,10 @@
-﻿using System;
+using System;
+using System.Collections.Generic;
 using System.Data;
 using System.Data.SQLite;
 using System.IO;
 using System.Net.Mail;
+using System.Web.Script.Serialization;
 using System.Security.Cryptography;
 
 namespace RMCFlowComercioLocal.Infrastructure
@@ -386,27 +388,96 @@ FROM audit_logs ORDER BY id DESC LIMIT 1000;");
             ResetAdministratorPassword(email, password, "administrator_recovered");
         }
 
+        public void RequestPasswordRecoveryCode(string email)
+        {
+            var normalized=(email??string.Empty).Trim().ToLowerInvariant();
+            if(!IsActivated()) throw new InvalidOperationException("Esta instalação ainda não está ativada.");
+            if(string.IsNullOrWhiteSpace(normalized)) throw new InvalidOperationException("Informe o e-mail de acesso.");
+            try { var parsed=new MailAddress(normalized); if(!string.Equals(parsed.Address,normalized,StringComparison.OrdinalIgnoreCase)) throw new FormatException(); }
+            catch { throw new InvalidOperationException("Informe um endereço de e-mail válido."); }
+            if(!HasAdministratorEmail(normalized)) throw new InvalidOperationException("Não encontramos um administrador com esse e-mail nesta empresa.");
+            var requestCode=Get("license_request_code"); var licenseCode=Get("license_code");
+            if(string.IsNullOrWhiteSpace(requestCode)||string.IsNullOrWhiteSpace(licenseCode)) throw new InvalidOperationException("Os dados da licença não foram encontrados. Entre em contato com o suporte.");
+            var bytes=new byte[16]; using(var random=RandomNumberGenerator.Create()) random.GetBytes(bytes);
+            var nonce=BitConverter.ToString(bytes).Replace("-",string.Empty);
+            Set("password_recovery_nonce",nonce); Set("password_recovery_requested_at",DateTime.UtcNow.ToString("o"));
+            AddAudit("password_recovery_requested",normalized);
+            CallRecoveryApi(new Dictionary<string,object>{{"action","request"},{"product_code","comercio-local"},{"license_code",licenseCode},{"request_code",requestCode},{"nonce",nonce}});
+        }
+
         public string CreatePasswordRecoveryRequest()
         {
-            if (!IsActivated()) throw new InvalidOperationException("Esta instalação não está ativada.");
-            var requestCode=Get("license_request_code");
-            if (string.IsNullOrWhiteSpace(requestCode)) throw new InvalidOperationException("Código de solicitação da licença não encontrado.");
-            var bytes=new byte[12]; using(var random=RandomNumberGenerator.Create()) random.GetBytes(bytes);
-            var nonce=BitConverter.ToString(bytes).Replace("-", string.Empty);
+            if(!IsActivated()) throw new InvalidOperationException("Esta instala\u00e7\u00e3o ainda n\u00e3o est\u00e1 ativada.");
+            var requestCode=Get("license_request_code"); var licenseCode=Get("license_code");
+            if(string.IsNullOrWhiteSpace(requestCode)||string.IsNullOrWhiteSpace(licenseCode)) throw new InvalidOperationException("Os dados da licen\u00e7a n\u00e3o foram encontrados.");
+            var bytes=new byte[16]; using(var random=RandomNumberGenerator.Create()) random.GetBytes(bytes);
+            var nonce=BitConverter.ToString(bytes).Replace("-",string.Empty);
             Set("password_recovery_nonce",nonce); Set("password_recovery_requested_at",DateTime.UtcNow.ToString("o"));
-            AddAudit("password_recovery_requested",requestCode);
+            AddAudit("password_recovery_requested","offline");
             return "RMCREC1|"+requestCode+"|"+nonce;
         }
 
-        public void CompletePasswordRecovery(string authorization, string email, string password, string publicKeyPath)
+        public void CompletePasswordRecovery(string email, string code, string password, string publicKeyPath)
         {
+            var normalized=(email??string.Empty).Trim().ToLowerInvariant();
+            if(string.IsNullOrWhiteSpace(code)) throw new InvalidOperationException("Informe o código recebido por e-mail.");
+            if(string.IsNullOrWhiteSpace(password)||password.Length<8) throw new InvalidOperationException("Use uma nova senha com pelo menos 8 caracteres.");
+            if(!HasAdministratorEmail(normalized)) throw new InvalidOperationException("Não encontramos um administrador com esse e-mail nesta empresa.");
+            var values=CallRecoveryApi(new Dictionary<string,object>{{"action","complete"},{"product_code","comercio-local"},{"license_code",Get("license_code")},{"request_code",Get("license_request_code")},{"nonce",Get("password_recovery_nonce")},{"code",code.Trim()}});
+            var authorization=Convert.ToString(values["recovery_authorization"]);
+            string result;
+            if(!LicenseService.TryValidatePasswordRecovery(authorization,Get("license_code"),Get("license_request_code"),Get("password_recovery_nonce"),publicKeyPath,out result)) throw new InvalidOperationException(result);
+            CompleteOfflinePasswordRecovery(authorization,normalized,password,publicKeyPath);
+        }
+
+        public void CompleteOfflinePasswordRecovery(string authorization, string email, string password, string publicKeyPath)
+        {
+            var normalized=(email??string.Empty).Trim().ToLowerInvariant();
+            if(string.IsNullOrWhiteSpace(password)||password.Length<8) throw new InvalidOperationException("Use uma nova senha com pelo menos 8 caracteres.");
+            if(!HasAdministratorEmail(normalized)) throw new InvalidOperationException("N\u00e3o encontramos um administrador com esse e-mail nesta empresa.");
             string result;
             if(!LicenseService.TryValidatePasswordRecovery(authorization,Get("license_code"),Get("license_request_code"),Get("password_recovery_nonce"),publicKeyPath,out result)) throw new InvalidOperationException(result);
             CreateRecoverySafetyBackup();
-            ResetAdministratorPassword(email,password,"administrator_recovered_signed");
+            ResetAdministratorPassword(normalized,password,"administrator_recovered_signed");
             Set("password_recovery_nonce",string.Empty); Set("password_recovery_used_at",DateTime.UtcNow.ToString("o"));
         }
 
+        private bool HasAdministratorEmail(string email)
+        {
+            using(var connection=new SQLiteConnection("Data Source="+_databasePath+";Version=3;"))
+            using(var command=new SQLiteCommand("SELECT COUNT(1) FROM users WHERE lower(email)=@email AND role='Administrador'",connection))
+            {
+                connection.Open(); command.Parameters.AddWithValue("@email",email.Trim().ToLowerInvariant());
+                return Convert.ToInt32(command.ExecuteScalar())==1;
+            }
+        }
+
+        private static Dictionary<string,object> CallRecoveryApi(Dictionary<string,object> payload)
+        {
+            try
+            {
+                System.Net.ServicePointManager.SecurityProtocol=System.Net.SecurityProtocolType.Tls12;
+                var serializer=new System.Web.Script.Serialization.JavaScriptSerializer();
+                var request=(System.Net.HttpWebRequest)System.Net.WebRequest.Create("https://licencas.rmcsites.com.br/api/password-recovery.php");
+                request.Method="POST"; request.ContentType="application/json; charset=utf-8"; request.Accept="application/json"; request.Timeout=20000; request.ReadWriteTimeout=20000;
+                var body=System.Text.Encoding.UTF8.GetBytes(serializer.Serialize(payload));
+                using(var stream=request.GetRequestStream()) stream.Write(body,0,body.Length);
+                using(var response=(System.Net.HttpWebResponse)request.GetResponse())
+                using(var reader=new StreamReader(response.GetResponseStream()))
+                {
+                    var result=serializer.Deserialize<Dictionary<string,object>>(reader.ReadToEnd());
+                    if(result==null) throw new InvalidOperationException("O serviço de recuperação retornou uma resposta inválida.");
+                    if(result.ContainsKey("error")) throw new InvalidOperationException(Convert.ToString(result["error"]));
+                    return result;
+                }
+            }
+            catch(System.Net.WebException ex)
+            {
+                string detail=null;
+                if(ex.Response!=null) using(var reader=new StreamReader(ex.Response.GetResponseStream())) { try { var result=new System.Web.Script.Serialization.JavaScriptSerializer().Deserialize<Dictionary<string,object>>(reader.ReadToEnd()); if(result!=null&&result.ContainsKey("error")) detail=Convert.ToString(result["error"]); else if(result!=null&&result.ContainsKey("message")) detail=Convert.ToString(result["message"]); } catch { } }
+                throw new InvalidOperationException(detail??"Não foi possível acessar a recuperação agora. Verifique a conexão e tente novamente.",ex);
+            }
+        }
         private void CreateRecoverySafetyBackup()
         {
             var directory=Path.Combine(Path.GetDirectoryName(_databasePath),"recovery-backups"); Directory.CreateDirectory(directory);
